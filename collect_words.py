@@ -6,9 +6,6 @@ import cv2
 import numpy as np
 import mediapipe as mp
 
-mp_face_mesh = mp.solutions.face_mesh
-mp_pose = mp.solutions.pose
-
 import time
 import csv
 import os
@@ -170,20 +167,25 @@ def main():
     )
     detector = vision.HandLandmarker.create_from_options(options)
 
-    face_mesh = mp_face_mesh.FaceMesh(
-        max_num_faces=1,
-        refine_landmarks=False,
-        min_detection_confidence=0.50,
+    face_options = vision.FaceLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_path="face_landmarker.task"),
+        running_mode=vision.RunningMode.VIDEO,
+        num_faces=1,
+        min_face_detection_confidence=0.50,
+        min_face_presence_confidence=0.50,
         min_tracking_confidence=0.50
     )
+    face_detector = vision.FaceLandmarker.create_from_options(face_options)
 
-    pose_tracker = mp_pose.Pose(
-        static_image_mode=False,
-        model_complexity=0, 
-        min_detection_confidence=0.50,
+    pose_options = vision.PoseLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_path="pose_landmarker_lite.task"),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.50,
+        min_pose_presence_confidence=0.50,
         min_tracking_confidence=0.50
     )
-
+    pose_detector = vision.PoseLandmarker.create_from_options(pose_options)
     dummy_pts = np.zeros((21, 3))
     num_hand_features = len(extract_hand_features(dummy_pts))
     num_face_features = len(KEY_FACE_INDICES) * 3
@@ -369,8 +371,8 @@ def main():
             if hand_feats is None:
                 hand_feats = [0.0] * num_hand_features
 
-            face_results = face_mesh.process(rgb_frame)
-            face_lms = face_results.multi_face_landmarks[0].landmark if face_results.multi_face_landmarks else None
+            face_result = face_detector.detect_for_video(mp_image, frame_timestamp_ms)
+            face_lms = face_result.face_landmarks[0] if face_result.face_landmarks else None
             face_feats = extract_face_features(face_lms)
 
             if face_lms:
@@ -378,8 +380,8 @@ def main():
                     lm = face_lms[idx]
                     cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 2, COLOR_MINT, -1, cv2.LINE_AA)
 
-            pose_results = pose_tracker.process(rgb_frame)
-            pose_lms = pose_results.pose_landmarks.landmark if pose_results.pose_landmarks else None
+            pose_result = pose_detector.detect_for_video(mp_image, frame_timestamp_ms)
+            pose_lms = pose_result.pose_landmarks[0] if pose_result.pose_landmarks else None
             arm_feats = extract_arm_features(pose_lms)
 
             if pose_lms:
@@ -421,6 +423,9 @@ def main():
         print(f"saved sample {sample_idx}/{samples_to_collect} for '{word_to_record}'")
 
     cap.release()
+    detector.close()
+    face_detector.close()
+    pose_detector.close()
     cv2.destroyAllWindows()
     print(f"\nfinished. successfully added {sample_idx} samples to '{csv_file}'.")
 
