@@ -139,6 +139,8 @@ Day 64: Added 5 words.
 
 Day 65: Added 2 words.
 
-Day 66: Added 5 wwords.
+Day 66: Added 5 words.
+
+Day 67: Haha 67, added 5 words.
 
 IDEAS FOR THE FUTURE: Make it so that you can pick which two hands to focus on in detector.py bcuz theres not always going to be just one person in the room. 
