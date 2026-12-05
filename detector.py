@@ -186,6 +186,90 @@ def is_open_hand(hand_landmarks):
 def is_two_open_hands(hand1, hand2):
     return is_open_hand(hand1) and is_open_hand(hand2)
 
+
+class HandFocus:
+    """Picks which (max two) hands we listen to when several people are in frame.
+    AUTO   - nothing locked: the two biggest (closest) hands.
+    LOCKED - click a hand to lock it; it's followed frame to frame, everyone else is ignored."""
+    MAX_FOCUS  = 2
+    MATCH_DIST = 0.20   # max jump between frames to count as the same hand
+    GRACE_SEC  = 1.5    
+
+    def __init__(self):
+        self.slots = []   
+    @staticmethod
+    def _center(hand):
+        idx = (0, 5, 9, 13, 17)
+        return np.array([sum(hand[i].x for i in idx) / 5.0,
+                         sum(hand[i].y for i in idx) / 5.0])
+
+    @staticmethod
+    def _size(hand):
+        return math.hypot(hand[0].x - hand[9].x, hand[0].y - hand[9].y)
+
+    @staticmethod
+    def _contains(hand, x, y, pad=0.03):
+        xs = [lm.x for lm in hand]
+        ys = [lm.y for lm in hand]
+        return min(xs) - pad <= x <= max(xs) + pad and min(ys) - pad <= y <= max(ys) + pad
+
+    def clear(self):
+        self.slots = []
+
+    def update(self, hands, click=None, w=1, h=1):
+        now = time.time()
+        centers = [self._center(hd) for hd in hands]
+
+        # follow locked hands from the previous frame (closest pairs first)
+        for s in self.slots:
+            s["hi"] = None
+        pairs = sorted((float(np.linalg.norm(s["pos"] - c)), si, hi)
+                       for si, s in enumerate(self.slots) for hi, c in enumerate(centers))
+        used = set()
+        for dist, si, hi in pairs:
+            if dist > self.MATCH_DIST:
+                break
+            if self.slots[si]["hi"] is None and hi not in used:
+                self.slots[si].update(hi=hi, pos=centers[hi], seen=now)
+                used.add(hi)
+        self.slots = [s for s in self.slots if now - s["seen"] <= self.GRACE_SEC]
+
+        # click a hand: lock it (or unlock it if already locked)
+        if click is not None and hands:
+            px, py = click[0] / w, click[1] / h
+            hits = [i for i, hd in enumerate(hands) if self._contains(hd, px, py)]
+            if hits:
+                hi = min(hits, key=lambda i: np.linalg.norm(centers[i] - (px, py)))
+                existing = next((s for s in self.slots if s["hi"] == hi), None)
+                if existing:
+                    self.slots = [s for s in self.slots if s is not existing]
+                else:
+                    if len(self.slots) >= self.MAX_FOCUS:
+                        self.slots.pop(0)   
+                    self.slots.append({"pos": centers[hi], "seen": now, "hi": hi})
+
+        if self.slots:   
+            return [hands[s["hi"]] for s in self.slots if s["hi"] is not None]
+        if len(hands) <= self.MAX_FOCUS:
+            return hands
+        biggest = sorted(range(len(hands)), key=lambda i: self._size(hands[i]), reverse=True)[:self.MAX_FOCUS]
+        return [hands[i] for i in sorted(biggest)]   # keep mp's order so primary hand doesn't flip
+
+
+def draw_focus_overlay(frame, all_hands, focused, locked, w, h):
+    """Ignored hands: faint skeleton + click target. Locked hands: gold ring."""
+    for hand in all_hands:
+        c = HandFocus._center(hand)
+        pt = (int(c[0] * w), int(c[1] * h))
+        if not any(hand is f for f in focused):
+            for a, b in HAND_CONNECTIONS:
+                cv2.line(frame, (int(hand[a].x * w), int(hand[a].y * h)),
+                         (int(hand[b].x * w), int(hand[b].y * h)), HAIR, 1, cv2.LINE_AA)
+            cv2.circle(frame, pt, 14, TAUPE, 1, cv2.LINE_AA)
+        elif locked:
+            cv2.circle(frame, pt, 26, GOLD, 2, cv2.LINE_AA)
+
+
 def aggregate_sequence(sequence_matrix):
     seq = np.array(sequence_matrix, dtype=np.float32)
     mean_f = np.mean(seq, axis=0)
@@ -210,12 +294,14 @@ def transform_tense(sentence, tense_target):
 
 mouse_click_pos = None
 mouse_pos = None
+focus_click_pos = None
 
 def on_mouse_event(event, x, y, flags, param):
-    global mouse_click_pos, mouse_pos
+    global mouse_click_pos, mouse_pos, focus_click_pos
     mouse_pos = (x, y)
     if event == cv2.EVENT_LBUTTONDOWN:
         mouse_click_pos = (x, y)
+        focus_click_pos = (x, y)
 
 def hit(mx, my, rect):
     return rect[0] <= mx <= rect[2] and rect[1] <= my <= rect[3]
@@ -606,7 +692,7 @@ class SpeechToTextThread(threading.Thread):
 
 
 def main():
-    global mouse_click_pos
+    global mouse_click_pos, focus_click_pos
 
     asl_word_model = None
     if os.path.exists("asl_word_model.pkl"):
@@ -627,12 +713,13 @@ def main():
     stt_thread.start()
 
     tts = TextToSpeechEngine()
+    hand_focus = HandFocus()
 
     base_options = python.BaseOptions(model_asset_path="hand_landmarker.task")
     options = vision.HandLandmarkerOptions(
         base_options=base_options,
         running_mode=vision.RunningMode.VIDEO,
-        num_hands=2,
+        num_hands=6,
         min_hand_detection_confidence=0.60,
         min_hand_presence_confidence=0.60,
         min_tracking_confidence=0.60
@@ -918,8 +1005,17 @@ def main():
             arm_feats = cached_arm_feats
             intensity_mult, intensity_label = cached_intensity_mult, cached_intensity_label
 
+            click = focus_click_pos
+            focus_click_pos = None
+            if click and (selecting_synonym or selecting_punctuation or selecting_tense
+                          or show_controls_popup or show_voices_popup
+                          or click[1] < 80 or hit(*click, L.voice_btn) or hit(*click, L.controls_btn)
+                          or (not is_recording and finished_word and hit(*click, L.fin_box))):
+                click = None   # that click was meant for the UI
+            all_hands = [hd for hd in detection_result.hand_landmarks if is_valid_hand_shape(hd)]
+            valid_hands = hand_focus.update(all_hands, click, w, h)
+
             if detection_result.hand_landmarks:
-                valid_hands = [hd for hd in detection_result.hand_landmarks if is_valid_hand_shape(hd)]
                 if valid_hands:
                     hand_detected = True
                     primary_hand = valid_hands[0]
@@ -959,10 +1055,12 @@ def main():
                 bg_ai.update_data(None, None)
                 space_start_time, letter_hold_start_time, current_holding_letter, prev_wrist_pos = None, None, None, None
 
+            draw_focus_overlay(frame, all_hands, valid_hands, bool(hand_focus.slots), w, h)
             draw_hands_and_arms(frame, valid_hands, pose_lms, w, h)
         else:
             bg_ai.update_data(None, None)
             intensity_mult, intensity_label = 1.0, "NEUTRAL"
+            focus_click_pos = None
 
         if is_recording and not open_hand and not space_gesture_detected and hand_detected and not selecting_synonym and app_view == "SIGN":
             if current_mode == "SPELL":
@@ -1048,6 +1146,9 @@ def main():
             draw_button(frame, L.top[2], f"Sign   {current_mode}", "ghost", 0.38)
             draw_button(frame, L.top[3], "Delete", "ghost", 0.42)
             draw_button(frame, L.top[4], "Clear", "ghost", 0.42)
+
+            label(frame, f"Hands  locked {len(hand_focus.slots)}/2" if hand_focus.slots else "Hands  auto",
+                  (24, h - 114), GOLD if hand_focus.slots else TAUPE)
 
             card_x = 24
             if current_mode == "SPELL":
@@ -1174,7 +1275,7 @@ def main():
                   anchor="center", scale=0.32)
 
         if show_controls_popup:
-            cb = modal_box(cx, cy, 560, 410)
+            cb = modal_box(cx, cy, 560, 440)
             draw_modal(frame, cb, "CONTROLS", "Keyboard and gesture reference")
             rows = [
                 ("T", "Switch sign / transcription view"),
@@ -1185,6 +1286,7 @@ def main():
                 ("Q", "Quit the application"),
                 ("TWO PALMS", "Hold open for 1s to add a space"),
                 ("HOLD 2S", "Hold a sign to type its letter"),
+                ("CLICK HAND", "Lock hand to follow, F resets"),
             ]
             for i, (k, d) in enumerate(rows):
                 y = cb[1] + 118 + i * 32
@@ -1232,6 +1334,8 @@ def main():
                 current_mode = "WORD" if current_mode == "SPELL" else "SPELL"
                 word_sequence_buffer.clear()
                 last_word_pred_time = 0.0
+            elif key == ord('f') and app_view == "SIGN":
+                hand_focus.clear()
             elif key == ord('s'):
                 if app_view == "SIGN":
                     is_recording = not is_recording
