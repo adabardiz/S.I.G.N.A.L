@@ -151,5 +151,7 @@ Day 70: Added 5 numbers
 
 Day 71: Added 5 numbers. Added click-to-lock feature to pick which two hands to detect.
 
+Day 72: Added 5 numbers.
+
 
 
