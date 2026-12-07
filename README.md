@@ -153,5 +153,6 @@ Day 71: Added 5 numbers. Added click-to-lock feature to pick which two hands to 
 
 Day 72: Added 5 numbers.
 
+Day 73: Added 5 numbers.
 
 
