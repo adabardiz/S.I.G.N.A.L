@@ -158,3 +158,5 @@ Day 73: Added 5 numbers.
 Day 74: Back from Croatia! Added 5 numbers.
 
 Day 75: Added 5 numbers.
+
+Day 76: Added 5 numbers.
